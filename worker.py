@@ -12,10 +12,10 @@ def preflight_checks():
     """Validate environment before starting the worker."""
     errors = []
 
-    # Check Anthropic API key
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    # Check Groq API key
+    if not os.environ.get("GROQ_API_KEY"):
         errors.append(
-            "ANTHROPIC_API_KEY not set. "
+            "GROQ_API_KEY not set. "
             "Copy .env.example to .env and paste your key."
         )
 
@@ -35,7 +35,7 @@ def preflight_checks():
         print()
         sys.exit(1)
 
-    print("  [OK] Anthropic API key")
+    print("  [OK] Groq API key")
     print("  [OK] Kubernetes cluster")
 
 

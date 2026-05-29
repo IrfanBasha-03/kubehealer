@@ -21,12 +21,13 @@ with workflow.unsafe.imports_passed_through():
 TOOLS = [
     {
         "name": "list_pods",
-        "description": "List all pods in a namespace with status, readiness, and restart count.",
+        "description": "List all pods in a namespace with status, readiness, and restart count. If no namespace is provided, uses 'default'.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "namespace": {"type": "string", "description": "Kubernetes namespace", "default": "default"},
+                "namespace": {"type": "string", "description": "Kubernetes namespace (e.g. 'default')"},
             },
+            "required": ["namespace"],
         },
     },
     {
@@ -36,22 +37,22 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "pod_name": {"type": "string", "description": "Name of the pod"},
-                "namespace": {"type": "string", "description": "Kubernetes namespace", "default": "default"},
+                "namespace": {"type": "string", "description": "Kubernetes namespace (e.g. 'default')"},
             },
-            "required": ["pod_name"],
+            "required": ["pod_name", "namespace"],
         },
     },
     {
         "name": "get_pod_logs",
-        "description": "Get recent log output from a pod.",
+        "description": "Get recent log output from a pod. Returns the last 50 lines by default.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "pod_name": {"type": "string", "description": "Name of the pod"},
-                "namespace": {"type": "string", "description": "Kubernetes namespace", "default": "default"},
-                "tail_lines": {"type": "integer", "description": "Number of recent lines", "default": 50},
+                "namespace": {"type": "string", "description": "Kubernetes namespace (e.g. 'default')"},
+                "tail_lines": {"type": "integer", "description": "Number of recent lines to return"},
             },
-            "required": ["pod_name"],
+            "required": ["pod_name", "namespace"],
         },
     },
     {
@@ -61,9 +62,9 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "pod_name": {"type": "string", "description": "Name of the pod"},
-                "namespace": {"type": "string", "description": "Kubernetes namespace", "default": "default"},
+                "namespace": {"type": "string", "description": "Kubernetes namespace (e.g. 'default')"},
             },
-            "required": ["pod_name"],
+            "required": ["pod_name", "namespace"],
         },
     },
     {
@@ -72,8 +73,9 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "namespace": {"type": "string", "description": "Kubernetes namespace to heal", "default": "default"},
+                "namespace": {"type": "string", "description": "Kubernetes namespace to heal (e.g. 'default')"},
             },
+            "required": ["namespace"],
         },
     },
     {

@@ -3,3 +3,5 @@
 __pycache__/
 *.pyc
 SPEAKER_NOTES.md
+LINKEDIN_POST.md
+temporal_logs

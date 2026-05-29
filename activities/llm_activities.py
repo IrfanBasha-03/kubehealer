@@ -1,7 +1,8 @@
 import json
+import os
 import re
 
-import anthropic
+from openai import OpenAI
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
@@ -33,9 +34,16 @@ Common patterns:
 VALID_ACTIONS = {"restart_pod", "fix_image", "patch_resources", "skip"}
 
 
+def _get_groq_client() -> OpenAI:
+    """Create an OpenAI client pointed at Groq's API."""
+    return OpenAI(
+        api_key=os.environ.get("GROQ_API_KEY"),
+        base_url="https://api.groq.com/openai/v1",
+    )
+
+
 def _parse_json_response(text: str) -> dict:
-    """Parse JSON from Claude's response, stripping markdown fences if present."""
-    # Strip opening fences (```json, ```JSON, ```) and closing fences (```)
+    """Parse JSON from the LLM response, stripping markdown fences if present."""
     cleaned = re.sub(r"```(?:json|JSON)?\s*", "", text)
     cleaned = re.sub(r"```\s*$", "", cleaned, flags=re.MULTILINE)
     cleaned = cleaned.strip()
@@ -44,41 +52,48 @@ def _parse_json_response(text: str) -> dict:
 
 @activity.defn
 async def diagnose_pod(pod_details: str) -> Diagnosis:
-    activity.logger.info("Asking Claude to diagnose pod")
+    activity.logger.info("Asking Groq LLM to diagnose pod")
 
-    ai = anthropic.Anthropic()
+    client = _get_groq_client()
 
     try:
-        response = ai.messages.create(
-            model="claude-sonnet-4-20250514",
+        response = client.chat.completions.create(
+            model="llama-3.3-70b-versatile",
             max_tokens=1024,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": pod_details}],
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": pod_details},
+            ],
+            temperature=0.1,
         )
-    except anthropic.AuthenticationError as e:
+    except Exception as e:
+        error_msg = str(e)
+        if "401" in error_msg or "auth" in error_msg.lower():
+            raise ApplicationError(
+                f"Groq auth failed: {e}",
+                non_retryable=True,
+            )
+        elif "429" in error_msg or "rate" in error_msg.lower():
+            raise ApplicationError(f"Groq rate limit: {e}")
+        elif "500" in error_msg or "502" in error_msg or "503" in error_msg:
+            raise ApplicationError(f"Groq server error: {e}")
         raise ApplicationError(
-            f"Anthropic auth failed: {e}",
-            non_retryable=True,
-        )
-    except anthropic.RateLimitError as e:
-        raise ApplicationError(f"Anthropic rate limit: {e}")
-    except anthropic.APIStatusError as e:
-        if e.status_code >= 500:
-            raise ApplicationError(f"Anthropic server error: {e}")
-        raise ApplicationError(
-            f"Anthropic API error: {e}",
+            f"Groq API error: {e}",
             non_retryable=True,
         )
 
-    if not response.content:
-        raise ApplicationError("Claude returned empty response for diagnosis")
+    if not response.choices:
+        raise ApplicationError("Groq returned empty response for diagnosis")
 
-    raw_text = response.content[0].text
+    raw_text = response.choices[0].message.content
+
+    if not raw_text:
+        raise ApplicationError("Groq returned empty content for diagnosis")
 
     try:
         data = _parse_json_response(raw_text)
     except (json.JSONDecodeError, ValueError) as e:
-        raise ApplicationError(f"Failed to parse Claude diagnosis JSON: {e}")
+        raise ApplicationError(f"Failed to parse LLM diagnosis JSON: {e}")
 
     # Validate action is in known set
     action = data.get("action", "skip")

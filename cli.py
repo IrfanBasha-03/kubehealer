@@ -33,18 +33,28 @@ async def terminate_stale_workflow(client: Client):
 
 async def get_or_start_workflow(client: Client, namespace: str):
     """Reconnect to an existing conversation or start a new one."""
+    from temporalio.client import WorkflowExecutionStatus
+    from temporalio.common import WorkflowIDConflictPolicy
+
     try:
         handle = client.get_workflow_handle(WORKFLOW_ID)
-        await handle.query(ConversationWorkflow.get_state)
-        return handle, False
-    except RPCError:
-        handle = await client.start_workflow(
-            ConversationWorkflow.run,
-            ConversationInput(namespace=namespace, session_id=WORKFLOW_ID),
-            id=WORKFLOW_ID,
-            task_queue="kubehealer",
-        )
-        return handle, True
+        desc = await handle.describe()
+        # Only reconnect if the workflow is actually running
+        if desc.status == WorkflowExecutionStatus.RUNNING:
+            await handle.query(ConversationWorkflow.get_state)
+            return handle, False
+    except (RPCError, Exception):
+        pass
+
+    # Workflow doesn't exist or is not running — start fresh
+    handle = await client.start_workflow(
+        ConversationWorkflow.run,
+        ConversationInput(namespace=namespace, session_id=WORKFLOW_ID),
+        id=WORKFLOW_ID,
+        task_queue="kubehealer",
+        id_conflict_policy=WorkflowIDConflictPolicy.TERMINATE_EXISTING,
+    )
+    return handle, True
 
 
 async def main():

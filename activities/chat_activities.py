@@ -1,4 +1,7 @@
-import anthropic
+import json
+import os
+
+from openai import OpenAI
 from kubernetes import client, config
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -24,38 +27,178 @@ def _init_k8s():
 v1 = _init_k8s()
 
 
-# ── Claude API activity ───────────────────────────────────────
+def _get_groq_client() -> OpenAI:
+    """Create an OpenAI client pointed at Groq's API."""
+    return OpenAI(
+        api_key=os.environ.get("GROQ_API_KEY"),
+        base_url="https://api.groq.com/openai/v1",
+    )
+
+
+def _convert_tools_to_openai_format(tools: list) -> list:
+    """Convert Anthropic-style tool definitions to OpenAI function calling format."""
+    openai_tools = []
+    for tool in tools:
+        openai_tools.append({
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool.get("description", ""),
+                "parameters": tool.get("input_schema", {"type": "object", "properties": {}}),
+            },
+        })
+    return openai_tools
+
+
+def _convert_messages_to_openai_format(messages: list) -> list:
+    """Convert Anthropic-style messages to OpenAI chat format.
+
+    Handles:
+    - Simple text messages (string content)
+    - Content block arrays (Anthropic format with text/tool_use/tool_result blocks)
+    """
+    openai_messages = []
+
+    for msg in messages:
+        role = msg["role"]
+        content = msg["content"]
+
+        # Simple string content
+        if isinstance(content, str):
+            openai_messages.append({"role": role, "content": content})
+            continue
+
+        # Content is a list of blocks
+        if isinstance(content, list):
+            if role == "assistant":
+                # Assistant messages may contain text and tool_use blocks
+                text_parts = []
+                tool_calls = []
+
+                for block in content:
+                    if block.get("type") == "text":
+                        text_parts.append(block["text"])
+                    elif block.get("type") == "tool_use":
+                        tool_calls.append({
+                            "id": block["id"],
+                            "type": "function",
+                            "function": {
+                                "name": block["name"],
+                                "arguments": json.dumps(block["input"]),
+                            },
+                        })
+
+                assistant_msg = {"role": "assistant"}
+                if text_parts:
+                    assistant_msg["content"] = "\n".join(text_parts)
+                else:
+                    assistant_msg["content"] = None
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+                openai_messages.append(assistant_msg)
+
+            elif role == "user":
+                # User messages may contain tool_result blocks or text
+                for block in content:
+                    if block.get("type") == "tool_result":
+                        openai_messages.append({
+                            "role": "tool",
+                            "tool_call_id": block["tool_use_id"],
+                            "content": block["content"] if isinstance(block["content"], str) else json.dumps(block["content"]),
+                        })
+                    elif block.get("type") == "text":
+                        openai_messages.append({"role": "user", "content": block["text"]})
+                    elif isinstance(block, str):
+                        openai_messages.append({"role": "user", "content": block})
+
+    return openai_messages
+
+
+def _convert_response_to_anthropic_format(response) -> ClaudeResponse:
+    """Convert OpenAI response to Anthropic-style ClaudeResponse for compatibility."""
+    choice = response.choices[0]
+    message = choice.message
+    content_blocks = []
+
+    # Add text content if present
+    if message.content:
+        content_blocks.append({"type": "text", "text": message.content})
+
+    # Add tool calls if present
+    has_tool_calls = False
+    if message.tool_calls:
+        has_tool_calls = True
+        for tool_call in message.tool_calls:
+            try:
+                arguments = json.loads(tool_call.function.arguments)
+            except (json.JSONDecodeError, TypeError):
+                arguments = {}
+            content_blocks.append({
+                "type": "tool_use",
+                "id": tool_call.id,
+                "name": tool_call.function.name,
+                "input": arguments,
+            })
+
+    # Ensure we always have at least one content block
+    if not content_blocks:
+        content_blocks.append({"type": "text", "text": ""})
+
+    # Map stop reason — Groq/OpenAI uses "tool_calls", workflow expects "tool_use"
+    stop_reason = "end_turn"
+    if has_tool_calls or choice.finish_reason in ("tool_calls", "function_call"):
+        stop_reason = "tool_use"
+    elif choice.finish_reason == "stop":
+        stop_reason = "end_turn"
+    elif choice.finish_reason == "length":
+        stop_reason = "max_tokens"
+
+    return ClaudeResponse(stop_reason=stop_reason, content=content_blocks)
+
+
+# ── Groq API activity ───────────────────────────────────────
 
 
 @activity.defn
 async def call_claude(request: ClaudeRequest) -> ClaudeResponse:
-    """Call the Anthropic Messages API. Returns serializable response."""
-    activity.logger.info(f"Calling Claude ({len(request.messages)} messages, {len(request.tools)} tools)")
+    """Call the Groq API (OpenAI-compatible). Returns serializable response."""
+    activity.logger.info(f"Calling Groq ({len(request.messages)} messages, {len(request.tools)} tools)")
 
-    ai = anthropic.Anthropic()
+    client = _get_groq_client()
+
+    # Convert formats
+    openai_messages = [{"role": "system", "content": request.system_prompt}]
+    openai_messages.extend(_convert_messages_to_openai_format(request.messages))
+    openai_tools = _convert_tools_to_openai_format(request.tools)
 
     try:
-        response = ai.messages.create(
-            model="claude-sonnet-4-20250514",
-            max_tokens=4096,
-            system=request.system_prompt,
-            tools=request.tools,
-            messages=request.messages,
-        )
-    except anthropic.AuthenticationError as e:
-        raise ApplicationError(f"Anthropic auth failed: {e}", non_retryable=True)
-    except anthropic.RateLimitError as e:
-        raise ApplicationError(f"Anthropic rate limit: {e}")
-    except anthropic.APIStatusError as e:
-        if e.status_code >= 500:
-            raise ApplicationError(f"Anthropic server error: {e}")
-        raise ApplicationError(f"Anthropic API error: {e}", non_retryable=True)
+        kwargs = {
+            "model": "llama-3.3-70b-versatile",
+            "max_tokens": 4096,
+            "messages": openai_messages,
+            "temperature": 0.1,
+        }
+        if openai_tools:
+            kwargs["tools"] = openai_tools
+            kwargs["tool_choice"] = "auto"
 
-    # Convert Pydantic content blocks to plain dicts for Temporal serialization
-    content_dicts = [block.model_dump() for block in response.content]
+        response = client.chat.completions.create(**kwargs)
+    except Exception as e:
+        error_msg = str(e)
+        if "401" in error_msg or "auth" in error_msg.lower():
+            raise ApplicationError(f"Groq auth failed: {e}", non_retryable=True)
+        elif "429" in error_msg or "rate" in error_msg.lower():
+            raise ApplicationError(f"Groq rate limit: {e}")
+        elif "tool_use_failed" in error_msg or "Failed to call a function" in error_msg:
+            # Groq model failed to generate valid tool call — retryable
+            raise ApplicationError(f"Groq tool call generation failed (will retry): {e}")
+        elif "500" in error_msg or "502" in error_msg or "503" in error_msg:
+            raise ApplicationError(f"Groq server error: {e}")
+        raise ApplicationError(f"Groq API error: {e}", non_retryable=True)
 
-    activity.logger.info(f"Response: stop_reason={response.stop_reason}, {len(content_dicts)} blocks")
-    return ClaudeResponse(stop_reason=response.stop_reason, content=content_dicts)
+    result = _convert_response_to_anthropic_format(response)
+    activity.logger.info(f"Response: stop_reason={result.stop_reason}, {len(result.content)} blocks")
+    return result
 
 
 # ── Kubernetes read activities ─────────────────────────────────
